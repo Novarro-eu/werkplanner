@@ -1,0 +1,1 @@
+{ "name": "werkplanner", "private": true, "type": "module", "scripts": { "test": "node --test tests/logic.test.mjs tests/ics.test.mjs" }, "devDependencies": { "@supabase/supabase-js": "2.121.0", "http_ece": "1.2.0" } }

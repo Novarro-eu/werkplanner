@@ -1,0 +1,4 @@
+node_modules/
+tests/stack/.env
+tests/shots/
+tests/stack/.runtime.exs
