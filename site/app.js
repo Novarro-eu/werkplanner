@@ -26,7 +26,7 @@ let base = store.get('base'); // laatst opgehaalde gegevens
 let loggedIn = !!localStorage.getItem('wp.auth');
 let recovering = false;
 let online = navigator.onLine, lastSync = 0, busy = false, again = false, realtimeOn = false;
-let ui = { view: 'vandaag', week: null, month: null, sel: null };
+let ui = { subs: new Map(), view: 'vandaag', week: null, month: null, sel: null };
 let conflicts = [];
 
 // ---------- wijzigingen: eerst op het toestel, daarna online ----------
@@ -111,11 +111,22 @@ function signedOut() { loggedIn = false; base = null; for (const k of ['auth', '
 
 // ---------- acties ----------
 const taskById = (id) => view().tasks.find((t) => t.id === id);
-function complete(id, due, status = 'done') {
+const subsNow = (t, due) => L.subsOf(t, due, L.index(view()));
+async function complete(id, due, status = 'done', all = false) {
   const t = taskById(id); if (!t) return;
+  const left = status === 'done' && !all ? subsNow(t, due).filter((x) => !x.at) : [];
+  if (left.length && !await ask('Nog niet alles gedaan', html`Bij "${t.name}" ${left.length === 1 ? 'staat nog 1 deeltaak' : `staan nog ${left.length} deeltaken`} open:<br>${left.map((x) => html`<br>${x.name}`)}`, 'Toch afvinken', 'Nog niet')) return;
   push({ type: 'complete', task_id: id, due, status, task_name: t.name, deadline: t.deadline }, ...seenOps(id, due));
   clearPush(id, due);
-  toast(`${status === 'done' ? 'Gedaan' : 'Overgeslagen'}: ${t.name}`, 'Ongedaan maken', () => push({ type: 'uncomplete', task_id: id, due }));
+  toast(`${all ? 'Alle deeltaken gedaan, taak afgevinkt' : status === 'done' ? 'Gedaan' : 'Overgeslagen'}: ${t.name}`, 'Ongedaan maken', () => push({ type: 'uncomplete', task_id: id, due }));
+}
+/** Eén deeltaak aan- of uitvinken. Is alles gedaan, dan wordt ook de taak zelf afgevinkt. */
+function tickSub(id, due, sub) {
+  const t = taskById(id); if (!t) return; const all = subsNow(t, due), x = all.find((y) => y.id === sub); if (!x) return;
+  const key = { task_id: id, due: L.subDue(t, due), sub_id: sub }, main = view().completions.find((c) => c.task_id === id && c.due === due);
+  if (x.at) { push({ type: 'subuntick', ...key }, ...(main?.status === 'done' ? [{ type: 'uncomplete', task_id: id, due }] : [])); return; }
+  push({ type: 'subtick', ...key, task_name: t.name, sub_name: x.name });
+  if (!main && all.every((y) => y.at || y.id === sub)) complete(id, due, 'done', true);
 }
 const seenOps = (id, due) => { const keys = alarms().filter((e) => e.task.id === id && e.due === due).flatMap((e) => e.keys); return keys.length ? [{ type: 'seen', keys }] : []; };
 function snooze(id, due) {
@@ -167,14 +178,25 @@ function alarmBar() {
 // ---------- schermen ----------
 const STATUS = { late: 'TE LAAT', open: 'NOG TE DOEN', done: 'GEDAAN', skipped: 'OVERGESLAGEN', off: 'VRIJE DAG' };
 const check = html`<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 13l5 5 9-11" fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+const stamp = (iso) => { const l = L.local(Date.parse(iso)); return `${L.shortDate(l.date)} om ${l.time}`; };
+/** Het lijstje deeltaken onder een taak, dat je kunt open- en dichtklappen. */
+function subList(o, fin) {
+  const n = o.subs?.length || 0, done = n && o.subs.filter((x) => x.at).length; if (!n || (fin && !done)) return '';
+  const open = ui.subs.get(o.key) ?? (ui.view === 'vandaag' && !fin);
+  return html`<div class="subs"><button class="sm" data-a="subs" data-id="${o.task.id}" data-due="${o.due}" data-on="${open ? '' : '1'}" aria-expanded="${open}">${done} van ${n} deeltaken gedaan (${open ? 'verbergen' : 'tonen'})</button>
+    ${done === n && !fin && html`<p class="small">Alle deeltaken zijn gedaan. Vink nu de taak zelf af.</p>`}
+    ${open && html`${o.subs.map((x) => html`<button class="sub" role="checkbox" aria-checked="${!!x.at}" data-a="sub" data-id="${o.task.id}" data-due="${o.due}" data-sub="${x.id}"><span class="box">${x.at && check}</span><span><span class="sn">${x.name}</span><span class="soft small">${x.at ? `Gedaan op ${stamp(x.at)}` : 'Nog te doen'}</span></span></button>`)}
+      <button class="sm" data-a="edit" data-id="${o.task.id}">Deeltaken wijzigen</button>`}</div>`;
+}
 function item(o, { date = false, skip = false } = {}) {
   const t = o.task, fin = o.status === 'done' || o.status === 'skipped';
-  const when = fin ? `${L.shortDate(L.local(Date.parse(o.completion.done_at)).date)} om ${L.local(Date.parse(o.completion.done_at)).time}` : '';
+  const when = fin ? stamp(o.completion.done_at) : '';
   return html`<li class="item ${o.status}"><button class="tick" role="checkbox" aria-checked="${fin}" aria-label="${fin ? 'Ongedaan maken' : 'Afvinken'}: ${t.name}" data-a="${fin ? 'undo' : 'done'}" data-id="${t.id}" data-due="${o.due}">${fin && check}</button>
     <div class="txt"><div class="name">${t.name}</div>
     <div class="meta"><span class="tag ${o.status}">${STATUS[o.status]}</span><span>${date && `${L.shortDate(o.due)} `}voor ${t.deadline}</span>
     ${fin ? html`<span class="soft">${when}</span>` : o.status !== 'off' && html`<span class="left">${L.remaining(o.at, now())}</span>`}</div>
     ${t.note && html`<div class="soft small">${t.note}</div>`}
+    ${subList(o, fin)}
     ${skip && html`<div class="row"><button data-a="skip" data-id="${t.id}" data-due="${o.due}" class="sm">Overslaan</button></div>`}</div></li>`;
 }
 const list = (os, opt) => html`<ul class="list">${os.map((o) => item(o, opt))}</ul>`;
@@ -185,7 +207,7 @@ const views = {
   vandaag() {
     const v = view(), t = now(), d = L.today(t), ix = L.index(v), os = L.occurrences(v, d, d, t, ix), before = L.lateBefore(v, d, t, ix);
     const late = os.filter((o) => o.status === 'late'), open = os.filter((o) => o.status === 'open'), fin = os.filter((o) => ['done', 'skipped'].includes(o.status)), off = os.filter((o) => o.status === 'off');
-    const soon = L.upcomingMonthly(v, d, t, ix); let next = null;
+    const soon = L.upcomingMonthly(v, d, t, ix), going = L.ongoing(v, d, t, ix); let next = null;
     if (!open.length && !late.length) for (let i = 1; i < 32 && !next; i++) { const n = L.occurrences(v, L.addDays(d, i), L.addDays(d, i), t, ix).filter((o) => o.status === 'open'); if (n.length) next = [L.addDays(d, i), n.length]; }
     return html`<div class="row between"><div><h1>${L.longDate(d)}</h1><p class="soft">${os.length ? `${fin.length} van ${os.length} gedaan` : 'Geen taken vandaag'}</p></div>${offBtn(d)}</div>
       ${isOff(d) && html`<p class="card"><span class="tag off">VRIJE DAG</span> Taken van vandaag tellen niet als te laat en je krijgt vandaag geen meldingen.</p>`}
@@ -194,6 +216,7 @@ const views = {
       ${open.length > 0 && html`<h2>Nog te doen</h2>${list(open)}`}
       ${off.length > 0 && html`<h2>Taken van je vrije dag</h2>${list(off)}`}
       ${next && html`<p class="card">Niets meer te doen vandaag. Volgende: ${L.longDate(next[0])}, ${plural(next[1], 'taak', 'taken')}.</p>`}
+      ${going.length > 0 && html`<h2>Hier kun je al aan werken</h2>${list(going, { date: true })}`}
       ${soon.length > 0 && html`<h2>Maanddeadline die eraan komt</h2>${list(soon, { date: true })}`}
       ${fin.length > 0 && html`<h2>Afgewerkt</h2>${list(fin)}`}
       ${!v.tasks.length && html`<p class="card">Je hebt nog geen taken. Voeg er een toe bij <a href="#taken">Taken</a>.</p>`}`;
@@ -223,12 +246,12 @@ const views = {
     return html`<div class="row between"><h1>Taken beheren</h1><button class="pri" data-a="new">Taak toevoegen</button></div>
       ${g.map(([k, n]) => { const ts = v.tasks.filter((t) => t.kind === k).sort((a, b) => (a.once_date || '').localeCompare(b.once_date || '') || Math.min(...a.weekdays, 9) - Math.min(...b.weekdays, 9) || a.deadline.localeCompare(b.deadline)); return ts.length > 0 && html`<h2>${n}</h2>${ts.map((t) => html`<article class="card"><h3>${t.name}</h3>
         ${t.paused && html`<span class="tag">GEPAUZEERD</span>`}<p>${L.describe(t)}, voor ${t.deadline}</p>${t.note && html`<p class="soft">${t.note}</p>`}
-        <p class="small soft">Meldingen: ${t.reminders.length ? t.reminders.map(L.describeReminder).join('; ') : 'geen'}.${t.repeat && ' Blijft herhalen tot je afvinkt.'}</p>
+        ${t.subtasks?.length > 0 && html`<p>${plural(t.subtasks.length, 'deeltaak', 'deeltaken')}: ${t.subtasks.map((x) => x.name).join(', ')}</p>`}<p class="small soft">${L.describeReminders(t, v.settings)}</p>
         <div class="row"><button data-a="edit" data-id="${t.id}">Wijzigen</button><button data-a="pause" data-id="${t.id}">${t.paused ? 'Hervatten' : 'Pauzeren'}</button><button class="danger" data-a="del" data-id="${t.id}">Verwijderen</button></div></article>`)}`; })}`;
   },
   meer() {
     const v = view(), s = v.settings, d = L.today(now()), me = v.devices.find((x) => x.id === deviceId), on = pushOn && me?.push_on;
-    const off = v.days_off.map((x) => x.day).filter((x) => x >= d).sort(), hist = [...v.completions].sort((a, b) => b.done_at.localeCompare(a.done_at)); let prev = '';
+    const off = v.days_off.map((x) => x.day).filter((x) => x >= d).sort(), hist = [...v.completions, ...(v.subticks || []).map((x) => ({ ...x, status: 'done' }))].sort((a, b) => b.done_at.localeCompare(a.done_at)); let prev = '';
     return html`<h1>Meer</h1>
       <h2>Meldingen op dit toestel</h2><div class="card"><p><span class="tag ${on ? 'on' : 'late'}">MELDINGEN ${on ? 'AAN' : 'UIT'}</span></p>${pushHelp(on)}
         <div class="row">${!on && pushCan() && html`<button class="pri" data-a="push-on">Meldingen aanzetten</button>`}<button data-a="test" ${on ? '' : new Raw('disabled')}>Testmelding</button>${on && html`<button data-a="push-off">Uitzetten</button>`}</div>
@@ -240,7 +263,7 @@ const views = {
       <h2>Vrije dagen</h2><div class="card">${off.length ? html`<table>${off.map((x) => html`<tr><td class="cap">${L.longDate(x)} ${x.slice(0, 4)}</td><td><button data-a="off" data-day="${x}" data-on="">Verwijder</button></td></tr>`)}</table>` : html`<p class="soft">Geen vrije dagen gepland.</p>`}<div class="row"><button data-a="off-add">Vrije dagen toevoegen</button></div></div>
       <h2>Agenda</h2><div class="card"><p>Reserveoplossing: een agendabestand (.ics) met al je terugkerende taken en alarmen.</p><p><strong>Let op: agendameldingen blijven komen, ook als je een taak al hebt afgevinkt.</strong></p><p class="small soft">Wijzig je later een taak, exporteer dan opnieuw en verwijder eerst de oude afspraken. Taken met "vrijdag ervoor" staan er voor 2 jaar in. Sommige agenda's, zoals Outlook, nemen per afspraak maar één alarm over.</p><div class="row"><button data-a="ics">Exporteer naar agenda</button></div></div>
       <h2>Back-up</h2><div class="card"><p>Bewaar een kopie van je taken, vinkjes, vrije dagen en instellingen.</p><div class="row"><button data-a="backup">Back-up downloaden</button><button data-a="restore">Back-up terugzetten</button></div><input type="file" id="file" accept=".json,application/json" hidden></div>
-      <h2>Geschiedenis</h2><div class="card">${hist.length ? html`<table>${hist.slice(0, ui.hist || 40).map((c) => { const l = L.local(Date.parse(c.done_at)), h = l.date !== prev && html`<tr><td colspan="2"><strong class="cap">${L.longDate(l.date)} ${l.date.slice(0, 4)}</strong></td></tr>`; prev = l.date; return html`${h}<tr><td>${c.task_name}<br><span class="soft small">Deadline ${L.shortDate(c.due)}${c.deadline && ` ${c.deadline}`}</span></td><td>${STATUS[c.status]}<br><span class="small">om ${l.time}</span></td></tr>`; })}</table>` : html`<p class="soft">Nog niets afgevinkt.</p>`}<div class="row"><button data-a="hist">Ouder tonen</button></div></div>
+      <h2>Geschiedenis</h2><div class="card">${hist.length ? html`<table>${hist.slice(0, ui.hist || 40).map((c) => { const l = L.local(Date.parse(c.done_at)), h = l.date !== prev && html`<tr><td colspan="2"><strong class="cap">${L.longDate(l.date)} ${l.date.slice(0, 4)}</strong></td></tr>`; prev = l.date; return html`${h}<tr><td>${c.sub_id ? html`${c.sub_name}<br><span class="soft small">Deeltaak van ${c.task_name}</span>` : html`${c.task_name}<br><span class="soft small">Deadline ${L.shortDate(c.due)}${c.deadline && ` ${c.deadline}`}</span>`}</td><td>${STATUS[c.status]}<br><span class="small">om ${l.time}</span></td></tr>`; })}</table>` : html`<p class="soft">Nog niets afgevinkt.</p>`}<div class="row"><button data-a="hist">Ouder tonen</button></div></div>
       <h2>Account</h2><div class="card"><div class="row"><button data-a="pw">Wachtwoord wijzigen</button><button data-a="logout">Uitloggen op dit toestel</button></div></div>`;
   },
 };
@@ -255,8 +278,8 @@ function render() {
   }
   if (!view()) { app.innerHTML = html`<p class="boot">${online ? 'Je gegevens worden opgehaald…' : 'GEEN INTERNET. Je gegevens verschijnen zodra de verbinding terug is.'}</p>`; return; }
   if (!$('#main')) app.innerHTML = '<div class="top"></div><div id="net"></div><div id="alarm"></div><nav id="nav" aria-label="Schermen"></nav><main id="main"></main>';
-  const put = (el, h) => { h = String(h); if (el._h === h) return; el._h = h; const f = document.activeElement, k = el.contains(f) ? [f.id, f.dataset.a, f.dataset.id, f.dataset.due, f.dataset.day, f.dataset.n] : null; el.innerHTML = h;
-    if (k) [...el.querySelectorAll('button,input,a')].find((x) => same([x.id, x.dataset.a, x.dataset.id, x.dataset.due, x.dataset.day, x.dataset.n], k))?.focus({ preventScroll: true }); };
+  const put = (el, h) => { h = String(h); if (el._h === h) return; el._h = h; const f = document.activeElement, k = el.contains(f) ? [f.id, f.dataset.a, f.dataset.id, f.dataset.due, f.dataset.day, f.dataset.n, f.dataset.sub] : null; el.innerHTML = h;
+    if (k) [...el.querySelectorAll('button,input,a')].find((x) => same([x.id, x.dataset.a, x.dataset.id, x.dataset.due, x.dataset.day, x.dataset.n, x.dataset.sub], k))?.focus({ preventScroll: true }); };
   const n = unsent().length, stuck = n && (!online || now() - unsent()[0].at > 4000);
   put($('#net'), stuck ? html`<div class="net" role="alert">NIET OPGESLAGEN: ${plural(n, 'wijziging wacht', 'wijzigingen wachten')} op verbinding. Ze worden vanzelf opgeslagen.</div>`
     : !online ? html`<div class="net" role="alert">GEEN INTERNET. Nieuwe wijzigingen zijn NIET OPGESLAGEN tot de verbinding terug is.</div>`
@@ -281,32 +304,43 @@ function toast(text, label, fn) {
   clearTimeout(toastT); toastT = setTimeout(() => { $('#toast').innerHTML = ''; }, 7000);
 }
 
-const remRow = (r) => html`<div class="rem"><input type="number" min="0" max="999" inputmode="numeric" class="rn" aria-label="Aantal" value="${r.n}" required><select class="ru" aria-label="Eenheid"><option value="min" ${r.unit === 'min' ? new Raw('selected') : ''}>minuten vooraf</option><option value="hour" ${r.unit === 'hour' ? new Raw('selected') : ''}>uren vooraf</option><option value="day" ${r.unit === 'day' ? new Raw('selected') : ''}>dagen vooraf</option></select>
+const subRow = (x) => html`<div class="subrow"><input class="sn" maxlength="80" aria-label="Naam van de deeltaak" data-id="${x.id || uuid()}" value="${x.name || ''}"><button type="button" class="sx">Verwijder</button></div>`;
+const remRow = (r) => html`<div class="rem"><strong>Wanneer?</strong><input type="number" min="0" max="999" inputmode="numeric" class="rn" aria-label="Hoeveel minuten, uren of dagen vooraf" value="${r.n}" required><select class="ru" aria-label="Eenheid"><option value="min" ${r.unit === 'min' ? new Raw('selected') : ''}>minuten vooraf</option><option value="hour" ${r.unit === 'hour' ? new Raw('selected') : ''}>uren vooraf</option><option value="day" ${r.unit === 'day' ? new Raw('selected') : ''}>dagen vooraf</option></select>
   <label class="at" ${r.unit === 'day' ? '' : new Raw('hidden')}>om <input type="time" class="ra" aria-label="Uur van de melding" value="${r.at || '09:00'}"></label><button type="button" class="rx">Deze melding verwijderen</button></div>`;
 function taskForm(t) {
-  const isNew = !t, d = L.today(now()), orig = t || { name: '', note: '', kind: 'daily', weekdays: [2, 3, 4, 5], month_day: null, shift_friday: false, once_date: null, deadline: '15:00', reminders: [{ n: 15, unit: 'min' }], repeat: false, active_from: d };
+  const isNew = !t, d = L.today(now()), orig = t ? { ...t, subtasks: t.subtasks || [] } : { name: '', note: '', subtasks: [], kind: 'daily', weekdays: [2, 3, 4, 5], month_day: null, shift_friday: false, once_date: null, deadline: '15:00', reminders: [{ n: 15, unit: 'min' }], repeat: false, active_from: d };
   const chk = (b) => (b ? new Raw('checked') : ''), K = [['daily', 'Dagelijks'], ['weekly', 'Wekelijks'], ['monthly', 'Maandelijks'], ['once', 'Eenmalig']];
   dialog(html`<form id="tf"><h2>${isNew ? 'Taak toevoegen' : 'Taak wijzigen'}</h2>
     <div class="field"><label for="f-name">Naam</label><input id="f-name" maxlength="120" required value="${orig.name}"></div>
     <div class="field"><label for="f-note">Korte notitie (mag leeg blijven)</label><textarea id="f-note" rows="2" maxlength="1000" aria-describedby="f-w">${orig.note}</textarea><span class="warn" id="f-w">Zet hier geen klantgegevens in.</span></div>
+    <div class="field"><label>Deeltaken (mag leeg blijven)</label><p class="small soft">Een lijstje dat je apart kunt afvinken, bijvoorbeeld één regel per gesprek. Gebruik liefst alleen een voornaam of initialen, en geen gezondheidsgegevens.</p><div id="f-sub">${orig.subtasks.map(subRow)}</div><button type="button" id="f-sadd">Deeltaak toevoegen</button></div>
     <div class="field"><label for="f-kind">Herhaling</label><select id="f-kind">${K.map(([k, n]) => html`<option value="${k}" ${orig.kind === k ? new Raw('selected') : ''}>${n}</option>`)}</select></div>
     <div class="field" id="p-days"><label>Op welke dagen?</label><div class="days">${L.DAGEN.map((n, i) => html`<label class="row"><input type="checkbox" class="wd" value="${i + 1}" ${chk(orig.weekdays.includes(i + 1))}>${n}</label>`)}</div></div>
     <div class="field" id="p-month"><label class="row"><input type="radio" name="md" value="last" ${chk(!orig.month_day)}>Laatste dag van de maand</label><label class="row"><input type="radio" name="md" value="day" ${chk(orig.month_day)}>Vaste datum</label><label id="p-md">Dag van de maand (1 tot 31)<input type="number" id="f-md" min="1" max="31" inputmode="numeric" value="${orig.month_day || 1}"></label>
       <label class="row"><input type="checkbox" id="f-fri" ${chk(orig.shift_friday)}>Valt die dag op zaterdag, zondag of maandag, neem dan de vrijdag ervoor</label></div>
     <div class="field" id="p-once"><label for="f-date">Datum</label><input type="date" id="f-date" value="${orig.once_date || d}"></div>
     <div class="field"><label for="f-dl">Klaar voor (uur)</label><input type="time" id="f-dl" required value="${orig.deadline}"></div>
-    <div class="field"><label>Meldingen</label><div id="f-rem">${orig.reminders.map(remRow)}</div><button type="button" id="f-add">Melding toevoegen</button></div>
+    <div class="field"><label>Meldingen</label><p class="small" id="f-sum" aria-live="polite"></p><div id="f-rem">${orig.reminders.map(remRow)}</div><button type="button" id="f-add">Nog een melding toevoegen</button></div>
     <div class="field"><label class="row"><input type="checkbox" id="f-rep" ${chk(orig.repeat)}>Blijven herhalen tot ik afvink</label></div>
     <div class="field" id="p-from"><label for="f-from">Telt mee vanaf</label><input type="date" id="f-from" value="${orig.active_from}"></div>
     <p class="warn" id="f-err" role="alert"></p><div class="acts"><button class="pri">Opslaan</button><button type="button" id="f-no">Annuleren</button></div></form>`);
   let touched = false; const f = $('#tf'), kind = $('#f-kind'), show = () => { const k = kind.value; $('#p-days').hidden = k !== 'daily' && k !== 'weekly'; $('#p-month').hidden = k !== 'monthly'; $('#p-once').hidden = k !== 'once'; $('#p-from').hidden = k === 'once'; $('#p-md').hidden = $('[name=md]:checked').value === 'last'; };
-  show(); f.onchange = (e) => { show(); if (e.target.id === 'f-from') touched = true; if (e.target.matches('.ru')) $('.at', e.target.parentNode).hidden = e.target.value !== 'day'; };
-  f.onclick = (e) => { if (e.target.matches('.rx')) e.target.parentNode.remove(); };
-  $('#f-add').onclick = () => { if ($('#f-rem').children.length < 10) $('#f-rem').insertAdjacentHTML('beforeend', remRow({ n: 15, unit: 'min' })); }; $('#f-no').onclick = () => dlg.close();
+  const rems = () => [...f.querySelectorAll('.rem')].map((r) => { const unit = $('.ru', r).value, o = { n: +$('.rn', r).value, unit }; if (unit === 'day') o.at = $('.ra', r).value || '09:00'; return o; });
+  const sum = () => { $('#f-sum').textContent = L.describeReminders({ reminders: rems(), repeat: $('#f-rep').checked, deadline: $('#f-dl').value }, view().settings); };
+  const addSub = (name = '', after = null) => { if ($('#f-sub').children.length >= 60) return null; const h = String(subRow({ name })); if (after) after.insertAdjacentHTML('afterend', h); else $('#f-sub').insertAdjacentHTML('beforeend', h); return after ? after.nextElementSibling : $('#f-sub').lastElementChild; };
+  $('#f-sadd').onclick = () => { const r = addSub(); if (r) $('.sn', r).focus(); else $('#f-err').textContent = 'Een taak kan hoogstens 60 deeltaken hebben.'; };
+  f.onkeydown = (e) => { if (e.key === 'Enter' && e.target.matches('.sn')) { e.preventDefault(); const r = e.target.value.trim() && addSub('', e.target.parentNode); if (r) $('.sn', r).focus(); } };
+  f.onpaste = (e) => { // een geplakt lijstje wordt één deeltaak per regel
+    if (!e.target.matches('.sn')) return; const l = e.clipboardData.getData('text').split(/\r?\n/).map((x) => x.trim().slice(0, 80)).filter(Boolean); if (l.length < 2) return;
+    e.preventDefault(); let r = e.target.parentNode; if (!e.target.value.trim()) e.target.value = l.shift(); for (const x of l) r = addSub(x, r) || r;
+  };
+  f.oninput = sum; show(); sum(); f.onchange = (e) => { show(); sum(); if (e.target.id === 'f-from') touched = true; if (e.target.matches('.ru')) $('.at', e.target.parentNode).hidden = e.target.value !== 'day'; };
+  f.onclick = (e) => { if (e.target.matches('.rx,.sx')) { e.target.parentNode.remove(); sum(); } };
+  $('#f-add').onclick = () => { if ($('#f-rem').children.length < 10) $('#f-rem').insertAdjacentHTML('beforeend', remRow({ n: 15, unit: 'min' })); sum(); }; $('#f-no').onclick = () => dlg.close();
   f.onsubmit = (e) => {
     e.preventDefault(); const k = kind.value, wd = [...f.querySelectorAll('.wd:checked')].map((x) => +x.value), week = k === 'daily' || k === 'weekly', fail = (m) => { $('#f-err').textContent = m; };
     const n = { name: $('#f-name').value.trim(), note: $('#f-note').value.trim(), kind: k, weekdays: week ? wd : [], month_day: k === 'monthly' && $('[name=md]:checked').value === 'day' ? +$('#f-md').value : null, shift_friday: k === 'monthly' && $('#f-fri').checked, once_date: k === 'once' ? $('#f-date').value : null, deadline: $('#f-dl').value,
-      reminders: [...f.querySelectorAll('.rem')].map((r) => { const unit = $('.ru', r).value, o = { n: +$('.rn', r).value, unit }; if (unit === 'day') o.at = $('.ra', r).value || '09:00'; return o; }), repeat: $('#f-rep').checked, active_from: $('#f-from').value || d };
+      reminders: rems(), subtasks: [...f.querySelectorAll('.sn')].map((x) => ({ id: x.dataset.id, name: x.value.trim() })).filter((x) => x.name), repeat: $('#f-rep').checked, active_from: $('#f-from').value || d };
     if (!n.name) return fail('Vul een naam in.'); if (week && !wd.length) return fail('Kies minstens één dag.'); if (k === 'once' && !n.once_date) return fail('Kies een datum.'); if (k === 'monthly' && n.month_day !== null && !(n.month_day >= 1 && n.month_day <= 31)) return fail('Kies een dag van 1 tot 31.'); if (!n.deadline) return fail('Vul een uur in.');
     // Een nieuw schema telt pas vanaf nu, zodat het verleden niet plots "te laat" wordt.
     const sched = ['kind', 'weekdays', 'month_day', 'shift_friday'].some((x) => !same(n[x], orig[x])); let msg = '';
@@ -314,12 +348,15 @@ function taskForm(t) {
     dlg.close();
     if (isNew) { push({ type: 'create_task', task: { id: uuid(), paused: false, ...n } }); toast(`Toegevoegd: ${n.name}.${msg}`); return; }
     const keys = Object.keys(n).filter((x) => !same(n[x], orig[x])); if (!keys.length) return;
-    push({ type: 'update_task', task_id: t.id, patch: Object.fromEntries(keys.map((x) => [x, n[x]])), base: Object.fromEntries(keys.map((x) => [x, orig[x]])) }); toast(`Gewijzigd: ${n.name}`);
+    push({ type: 'update_task', task_id: t.id, patch: Object.fromEntries(keys.map((x) => [x, n[x]])), base: Object.fromEntries(keys.map((x) => [x, orig[x]])) });
+    // Komt er een deeltaak bij op een eenmalige taak die al klaar was, dan staat de taak weer open.
+    if (k === 'once' && n.subtasks.some((x) => !orig.subtasks.some((y) => y.id === x.id)) && view().completions.some((c) => c.task_id === t.id && c.due === n.once_date)) push({ type: 'uncomplete', task_id: t.id, due: n.once_date });
+    toast(`Gewijzigd: ${n.name}`);
   };
 }
 
-const FIELD = { name: 'Naam', note: 'Notitie', kind: 'Herhaling', weekdays: 'Dagen', month_day: 'Dag van de maand', shift_friday: 'Vrijdag ervoor', once_date: 'Datum', deadline: 'Klaar voor', reminders: 'Meldingen', repeat: 'Blijven herhalen', paused: 'Gepauzeerd', active_from: 'Telt mee vanaf', morning_on: 'Ochtendoverzicht', morning_at: 'Uur ochtendoverzicht', repeat_minutes: 'Herhalen om de (minuten)', repeat_until: 'Stop met herhalen om' };
-const human = (k, v) => (k === 'weekdays' ? v.map((x) => L.DAGEN_KORT[x - 1]).join(', ') || 'geen' : k === 'reminders' ? v.map(L.describeReminder).join('; ') || 'geen' : k === 'kind' ? { daily: 'dagelijks', weekly: 'wekelijks', monthly: 'maandelijks', once: 'eenmalig' }[v] : v === true ? 'aan' : v === false ? 'uit' : v === null && k === 'month_day' ? 'laatste dag' : v === null || v === '' ? 'leeg' : v);
+const FIELD = { name: 'Naam', note: 'Notitie', subtasks: 'Deeltaken', kind: 'Herhaling', weekdays: 'Dagen', month_day: 'Dag van de maand', shift_friday: 'Vrijdag ervoor', once_date: 'Datum', deadline: 'Klaar voor', reminders: 'Meldingen', repeat: 'Blijven herhalen', paused: 'Gepauzeerd', active_from: 'Telt mee vanaf', morning_on: 'Ochtendoverzicht', morning_at: 'Uur ochtendoverzicht', repeat_minutes: 'Herhalen om de (minuten)', repeat_until: 'Stop met herhalen om' };
+const human = (k, v) => (k === 'weekdays' ? v.map((x) => L.DAGEN_KORT[x - 1]).join(', ') || 'geen' : k === 'subtasks' ? (v || []).map((x) => x.name).join(', ') || 'geen' : k === 'reminders' ? v.map(L.describeReminder).join('; ') || 'geen' : k === 'kind' ? { daily: 'dagelijks', weekly: 'wekelijks', monthly: 'maandelijks', once: 'eenmalig' }[v] : v === true ? 'aan' : v === false ? 'uit' : v === null && k === 'month_day' ? 'laatste dag' : v === null || v === '' ? 'leeg' : v);
 async function showConflict() {
   if (dlg.open || !conflicts.length) return; const c = conflicts.shift(), o = c.op, name = o.type === 'update_settings' ? 'Instellingen' : c.current?.name || 'Deze taak';
   const mine = c.conflict === 'deleted'
@@ -371,7 +408,7 @@ async function saveFile(name, type, text) {
 }
 async function backup(prefix = 'werkplanner-backup') {
   if (unsent().length) await sync(); if (unsent().length || !online) throw new Error('Er is geen verbinding. Probeer opnieuw als alles opgeslagen is.');
-  const s = await rpc('get_state', { p_from: '1900-01-01' }); await saveFile(`${prefix}-${L.today(now())}.json`, 'application/json', JSON.stringify({ app: 'werkplanner', versie: 1, gemaakt: new Date().toISOString(), tasks: s.tasks, completions: s.completions, days_off: s.days_off, settings: s.settings }, null, 1));
+  const s = await rpc('get_state', { p_from: '1900-01-01' }); await saveFile(`${prefix}-${L.today(now())}.json`, 'application/json', JSON.stringify({ app: 'werkplanner', versie: 1, gemaakt: new Date().toISOString(), tasks: s.tasks, completions: s.completions, subticks: s.subticks, days_off: s.days_off, settings: s.settings }, null, 1));
 }
 async function restore(file) {
   let d; try { d = JSON.parse(await file.text()); } catch { /* geen json */ } if (d?.app !== 'werkplanner' || !Array.isArray(d.tasks)) return toast('Dit bestand is geen back-up van de werkplanner.');
@@ -385,6 +422,7 @@ function newPassword(first) {
 
 // ---------- klikken ----------
 const actions = {
+  sub: (b) => tickSub(b.id, b.due, b.sub), subs: (b) => { ui.subs.set(L.occKey(b.id, b.due), !!b.on); render(); },
   done: (b) => complete(b.id, b.due), skip: (b) => complete(b.id, b.due, 'skipped'), undo: (b) => push({ type: 'uncomplete', task_id: b.id, due: b.due }), snooze: (b) => snooze(b.id, b.due), seen: (b) => { push(...seenOps(b.id, b.due)); clearPush(b.id, b.due); }, 'seen-all': () => push({ type: 'seen', keys: alarms().flatMap((e) => e.keys) }),
   async 'skip-old'() { const os = L.lateBefore(view(), L.today(now()), now()); if (await ask('Alles overslaan?', `${plural(os.length, 'taak', 'taken')} van vorige dagen komen als "overgeslagen" in de geschiedenis.`, 'Overslaan')) push(...os.map((o) => ({ type: 'complete', task_id: o.task.id, due: o.due, status: 'skipped', task_name: o.task.name, deadline: o.task.deadline }))); },
   async off(b) {

@@ -44,13 +44,18 @@ main.wide{max-width:1240px}
 .cal button b{font-size:16px}.cal .out{visibility:hidden}.cal .now{border-color:var(--main);border-width:3px}.cal .sel{background:var(--panel);box-shadow:inset 0 0 0 2px var(--main)}
 .cal .m{background:var(--main);color:var(--on);border-radius:5px;padding:2px 4px;font-weight:600}.cal .m.late{background:var(--late);color:var(--bg)}.cal .long{display:none}.cal .short{font-size:12px;white-space:nowrap;display:block;text-align:center}.cal .m{padding:2px 0}
 .card{background:var(--panel);border-radius:12px;padding:16px;margin-bottom:12px}
-.item .txt>.row{margin-top:10px}.three{display:grid;grid-template-columns:1fr 1.3fr 1fr;max-width:480px}.three button{padding:10px 4px}
+.item .txt>.row{margin-top:10px}.subs{margin-top:10px;display:grid;gap:8px;justify-items:start}.subs p{margin:0;font-weight:650}
+.sub{display:flex;gap:12px;align-items:center;width:100%;text-align:left;padding:8px 10px;border:2px solid var(--line);background:var(--bg);color:var(--ink);font-weight:500}
+.sub .box{width:32px;height:32px;flex:none;border:3px solid var(--main);border-radius:8px;display:grid;place-items:center}.sub[aria-checked=true] .box{background:var(--main);color:var(--on)}.sub svg{width:20px;height:20px}
+.sub .sn,.sub .small{display:block;line-height:1.35}.sub[aria-checked=true] .sn{text-decoration:line-through}
+.subrow{display:grid;grid-template-columns:1fr auto;gap:8px;margin-bottom:8px}
+.three{display:grid;grid-template-columns:1fr 1.3fr 1fr;max-width:480px}.three button{padding:10px 4px}
 .card .row{margin-top:12px}
 .field{margin-bottom:18px}.grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:14px}
 .days{display:grid;grid-template-columns:repeat(auto-fill,minmax(118px,1fr));gap:0 10px}
 .warn{font-weight:700;color:var(--late)}
 .rem{display:grid;grid-template-columns:84px 1fr;gap:8px;margin-bottom:12px;padding-bottom:12px;border-bottom:1px solid var(--line)}
-.rem .at{grid-column:1/-1;display:flex;align-items:center;gap:10px;font-weight:400}.rem .at input{width:140px}.rem button{grid-column:1/-1;min-height:44px}
+.rem strong{grid-column:1/-1}.rem .at{grid-column:1/-1;display:flex;align-items:center;gap:10px;font-weight:400}.rem .at input{width:140px}.rem button{grid-column:1/-1;min-height:44px}
 dialog{width:min(640px,100vw);max-height:100dvh;border:0;border-radius:16px;padding:20px;background:var(--bg);color:var(--ink);overflow:auto}
 dialog::backdrop{background:#0009}dialog h2{margin-top:0}
 .acts{display:flex;flex-wrap:wrap;gap:10px;margin-top:18px}.acts button{flex:1 1 180px}

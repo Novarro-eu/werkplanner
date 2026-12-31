@@ -87,12 +87,19 @@ export const occKey = (taskId, due) => `${taskId}|${due}`;
 export function index(state) {
   return {
     done: new Map(state.completions.map((c) => [occKey(c.task_id, c.due), c])),
+    sub: new Map((state.subticks || []).map((x) => [`${occKey(x.task_id, x.due)}|${x.sub_id}`, x])),
     off: new Set(state.days_off.map((d) => d.day)),
     snooze: new Map(state.snoozes.map((s) => [occKey(s.task_id, s.due), Date.parse(s.until)])),
     seen: new Set(state.notices.filter((n) => n.seen_at).map((n) => n.key)),
     sent: new Set(state.notices.filter((n) => n.sent_at).map((n) => n.key)),
   };
 }
+// ---------- deeltaken ----------
+/** Bij een eenmalige taak hangen de deelvinkjes niet aan de datum: ze blijven staan als je de deadline verschuift. */
+export const subDue = (task, due) => (task.kind === 'once' ? '2000-01-01' : due);
+/** De deeltaken van een taak op een bepaalde dag, met het tijdstip waarop ze zijn afgevinkt. */
+export const subsOf = (task, due, ix) => (task.subtasks || []).map((s) => ({ ...s, at: ix.sub.get(`${occKey(task.id, subDue(task, due))}|${s.id}`)?.done_at || null }));
+
 const live = (state) => state.tasks.filter((t) => !t.deleted_at && !t.paused);
 
 /** Eén keer dat een taak gedaan moet worden, met haar status. */
@@ -101,7 +108,7 @@ function occ(task, due, ix, now) {
   const at = instant(due, task.deadline);
   const off = ix.off.has(due);
   const status = c ? c.status : off ? 'off' : at <= now ? 'late' : 'open';
-  return { task, due, at, status, completion: c, key: occKey(task.id, due) };
+  return { task, due, at, status, completion: c, key: occKey(task.id, due), subs: subsOf(task, due, ix) };
 }
 const byTime = (a, b) => a.at - b.at || a.task.name.localeCompare(b.task.name, 'nl');
 
@@ -142,11 +149,25 @@ export function upcomingMonthly(state, day, now, ix = index(state)) {
   return out.sort(byTime);
 }
 
+/** Eenmalige taken met deeltaken waar je al aan kunt werken, ook al is de deadline pas later. */
+export function ongoing(state, day, now, ix = index(state)) {
+  return live(state).filter((t) => t.kind === 'once' && t.subtasks?.length && t.once_date > day)
+    .map((t) => occ(t, t.once_date, ix, now)).filter((o) => o.status === 'open' || o.status === 'off').sort(byTime);
+}
+
 // ---------- meldingen ----------
 /** Tijdstip van één melding vóór een deadline. */
 export function reminderAt(task, due, r) {
   if (r.unit === 'day') return instant(addDays(due, -r.n), r.at || '09:00');
   return instant(due, task.deadline) - r.n * (r.unit === 'hour' ? 60 : 1) * MIN;
+}
+/** Wanneer "blijven herhalen" begint en stopt, en hoeveel meldingen dat hoogstens zijn. */
+export function repeatWindow(task, due, settings) {
+  const step = Math.max(5, settings.repeat_minutes || 10) * MIN, deadline = instant(due, task.deadline);
+  const sameDay = (task.reminders || []).map((r) => reminderAt(task, due, r)).filter((at) => local(at).date === due);
+  const start = sameDay.length ? Math.max(...sameDay) + step : deadline;
+  const stop = Math.max(instant(due, settings.repeat_until || '18:00'), deadline + 60 * MIN);
+  return { start, stop, step, max: Math.max(0, Math.floor((stop - start) / step) + 1) };
 }
 /**
  * Alle meldingen met een tijdstip in ]from, to]. Taken die gedaan zijn, gepauzeerde taken
@@ -163,23 +184,19 @@ export function reminders(state, from, to, ix = index(state)) {
     const add = (kind, due, at) => {
       if (at <= from || at > to || at < created) return;
       if (kind !== 'snooze' && ix.off.has(local(at).date)) return;
-      out.push({ kind, task: t, due, at, deadlineAt: instant(due, t.deadline), key: `${kind}|${t.id}|${due}|${at}` });
+      out.push({ kind, task: t, due, at, deadlineAt: instant(due, t.deadline), subs: subsOf(t, due, ix), key: `${kind}|${t.id}|${due}|${at}` });
     };
     for (const due of dueDates(t, addDays(a, -1), addDays(b, ahead + 1))) {
       if (ix.done.has(occKey(t.id, due))) continue;
-      const deadline = instant(due, t.deadline);
-      let last = null;
       for (const r of t.reminders || []) {
         const at = reminderAt(t, due, r);
         // valt de deadline op een vrije dag, dan blijven alleen de meldingen van dagen ervoor over
         if (!(ix.off.has(due) && local(at).date === due)) add('reminder', due, at);
-        if (local(at).date === due && (last === null || at > last)) last = at;
       }
       if (t.repeat && !ix.off.has(due)) {
-        const step = Math.max(5, s.repeat_minutes || 10) * MIN;
-        const stop = Math.max(instant(due, s.repeat_until || '18:00'), deadline + 60 * MIN);
+        const { start, stop, step } = repeatWindow(t, due, s);
         const snoozed = ix.snooze.get(occKey(t.id, due)) || 0;
-        for (let at = last === null ? deadline : last + step; at <= stop; at += step) {
+        for (let at = start; at <= stop; at += step) {
           if (at >= snoozed + step || !snoozed) add('repeat', due, at);
         }
       }
@@ -189,7 +206,7 @@ export function reminders(state, from, to, ix = index(state)) {
     const [id, due] = k.split('|');
     const t = live(state).find((x) => x.id === id);
     if (!t || ix.done.has(k) || until <= from || until > to || ix.off.has(local(until).date)) continue;
-    out.push({ kind: 'snooze', task: t, due, at: until, deadlineAt: instant(due, t.deadline), key: `snooze|${id}|${due}|${until}` });
+    out.push({ kind: 'snooze', task: t, due, at: until, deadlineAt: instant(due, t.deadline), subs: subsOf(t, due, ix), key: `snooze|${id}|${due}|${until}` });
   }
   const uniq = new Map(); // twee meldingen voor dezelfde taak op hetzelfde moment: één volstaat
   for (const e of out.sort((x, y) => x.at - y.at)) {
@@ -213,7 +230,19 @@ export function remaining(at, now) {
 export function eventText(e, now) {
   const d = local(now).date;
   const when = e.due === d ? 'vandaag' : e.due === addDays(d, 1) ? 'morgen' : longDate(e.due);
-  return { title: e.task.name, body: `Voor ${when} ${e.task.deadline} (${remaining(e.deadlineAt, now)})` };
+  const n = e.subs?.length || 0, open = n - (e.subs || []).filter((x) => x.at).length; // alleen aantallen, geen namen in de melding
+  const left = !n ? '' : open ? `, nog ${open} van ${n} deeltaken te doen` : ', alle deeltaken zijn gedaan';
+  return { title: e.task.name, body: `Voor ${when} ${e.task.deadline} (${remaining(e.deadlineAt, now)})${left}` };
+}
+/** In gewone taal hoeveel meldingen een taak geeft. */
+export function describeReminders(task, settings) {
+  const r = task.reminders || [], n = r.length;
+  let txt = n ? `${n} ${n === 1 ? 'melding' : 'meldingen'}: ${r.map(describeReminder).join('; ')}.` : 'Geen melding vooraf.';
+  if (task.repeat && task.deadline) {
+    const due = task.once_date || '2027-01-05', w = repeatWindow(task, due, settings);
+    if (w.max) txt += ` Daarna op de dag zelf om de ${w.step / MIN} minuten opnieuw, van ${local(w.start).time} tot ${local(w.stop).time}, tot je afvinkt (hoogstens ${w.max} keer).`;
+  }
+  return txt;
 }
 /** Ochtendoverzicht, of null op dagen zonder taken en op vrije dagen. */
 export function morning(state, now) {
@@ -258,6 +287,12 @@ export function applyOp(state, op) {
       }
       break;
     case 'uncomplete': s.completions = s.completions.filter((c) => !(c.task_id === op.task_id && c.due === op.due)); break;
+    case 'subtick':
+      if (!(s.subticks || []).some((x) => x.task_id === op.task_id && x.due === op.due && x.sub_id === op.sub_id)) {
+        s.subticks = [...(s.subticks || []), { task_id: op.task_id, due: op.due, sub_id: op.sub_id, done_at: stamp, task_name: op.task_name, sub_name: op.sub_name }];
+      }
+      break;
+    case 'subuntick': s.subticks = (s.subticks || []).filter((x) => !(x.task_id === op.task_id && x.due === op.due && x.sub_id === op.sub_id)); break;
     case 'create_task':
       if (!s.tasks.some((t) => t.id === op.task.id)) s.tasks = [...s.tasks, { version: 1, created_at: stamp, ...op.task }];
       break;

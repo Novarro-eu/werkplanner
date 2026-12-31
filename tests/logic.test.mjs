@@ -105,3 +105,28 @@ test('resterende tijd', () => {
   assert.equal(r(['2027-01-06', '12:00'], ['2027-01-06', '09:50']), 'nog 2 u 10 min'); assert.equal(r(['2027-01-06', '12:00'], ['2027-01-06', '12:05']), '5 min te laat');
   assert.equal(r(['2027-01-29', '15:00'], ['2027-01-06', '09:00']), 'nog 23 dagen'); assert.equal(r(['2027-01-05', '15:00'], ['2027-01-06', '09:00']), '1 dag te laat');
 });
+
+test('deeltaken: per keer apart, en bij een eenmalige taak onafhankelijk van de datum', () => {
+  const subtasks = [{ id: 'a', name: 'A' }, { id: 'b', name: 'B' }], now = L.instant('2027-01-05', '10:00');
+  const w = make({ name: 'W', kind: 'weekly', weekdays: [2], subtasks }), o = make({ name: 'O', kind: 'once', once_date: '2027-01-31', subtasks });
+  let s = state({ tasks: [w, o] }); const n = (t, due) => L.subsOf(t, due, L.index(s)).filter((x) => x.at).length;
+  for (const [t, due] of [[w, '2027-01-05'], [o, '2027-01-31']]) s = L.applyOp(s, { type: 'subtick', task_id: t.id, due: L.subDue(t, due), sub_id: 'a', at: now });
+  assert.deepEqual([n(w, '2027-01-05'), n(w, '2027-01-12'), n(o, '2027-01-31'), n({ ...o, once_date: '2027-01-29' }, '2027-01-29')], [1, 0, 1, 1]);
+  assert.deepEqual(L.ongoing(s, '2027-01-05', now).map((x) => x.task.name), ['O']); assert.equal(L.ongoing(s, '2027-01-31', now).length, 0);
+  s = L.applyOp(s, { type: 'subuntick', task_id: w.id, due: '2027-01-05', sub_id: 'a' }); assert.equal(n(w, '2027-01-05'), 0);
+  assert.equal(L.ongoing({ ...s, subticks: undefined }, '2027-01-05', now)[0].subs.length, 2, 'oude bewaarde gegevens zonder deelvinkjes');
+});
+test('melding noemt hoeveel deeltaken nog open zijn, zonder namen', () => {
+  const o = make({ name: 'O', kind: 'once', once_date: '2027-01-29', reminders: [{ n: 3, unit: 'day', at: '09:00' }], subtasks: [{ id: 'a', name: 'Geheim1' }, { id: 'b', name: 'Geheim2' }] });
+  const at = L.instant('2027-01-26', '09:00'), s = L.applyOp(state({ tasks: [o] }), { type: 'subtick', task_id: o.id, due: L.subDue(o), sub_id: 'a', at });
+  const e = L.reminders(s, at - 60000, at); assert.equal(e.length, 1); const t = L.eventText(e[0], at); assert.match(t.body, /nog 1 van 2 deeltaken te doen/); assert.ok(!JSON.stringify(t).includes('Geheim'));
+});
+test('uitleg over het aantal meldingen klopt met wat er echt verstuurd wordt', () => {
+  const st = state().settings;
+  assert.equal(L.describeReminders({ reminders: [{ n: 15, unit: 'min' }] }, st), '1 melding: 15 minuten vooraf.');
+  for (const reminders of [[{ n: 15, unit: 'min' }], [{ n: 3, unit: 'day', at: '09:00' }], []]) for (const deadline of ['15:00', '17:30']) {
+    const t = make({ name: 'O', kind: 'once', once_date: '2027-01-29', reminders, deadline, repeat: true });
+    const real = L.reminders(state({ tasks: [t] }), L.instant('2027-01-20', '00:00'), L.instant('2027-01-31', '00:00')).filter((e) => e.kind === 'repeat').length;
+    assert.equal(+L.describeReminders(t, st).match(/hoogstens (\d+) keer/)[1], real);
+  }
+});

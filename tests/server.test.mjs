@@ -9,7 +9,7 @@ const adm = (body) => fetch(U + '/auth/v1/admin/users', { method: 'POST', header
 const id = () => crypto.randomUUID(), clean = (t) => { const { deleted_at, version, created_at, ...x } = t; return { ...x, id: id() }; };
 let A, uid; const op = async (o, t = A) => (await call('/rest/v1/rpc/apply_op', { op: o }, t)); const st = async (t = A) => (await call('/rest/v1/rpc/get_state', { p_from: '2026-01-01' }, t)).j;
 sql('delete from auth.users', 'supabase_admin'); sql('alter table public.devices drop constraint if exists devices_endpoint_check');
-const TABLES = ['tasks', 'completions', 'days_off', 'settings', 'snoozes', 'notices', 'devices', 'sync_state'];
+const TABLES = ['tasks', 'completions', 'days_off', 'settings', 'snoozes', 'notices', 'devices', 'sync_state', 'subticks'];
 
 test('maar één account: tweede aanmelding geweigerd', async () => {
   const a = await adm({ email: 'ik@test.be', password: 'Wachtwoord-123', email_confirm: true }); assert.equal(a.s, 200); uid = a.j.id;
@@ -57,6 +57,20 @@ test('afvinken: dubbel afvinken bewaart het eerste tijdstip, teller loopt op', a
   const task_id = id(), r0 = (await st()).rev; await op({ type: 'complete', task_id, due: '2026-12-01', status: 'done', task_name: 'A', at: Date.parse('2026-12-01T10:00:00Z') });
   await op({ type: 'complete', task_id, due: '2026-12-01', status: 'done', task_name: 'A', at: Date.parse('2026-12-01T11:00:00Z') });
   const s = await st(); assert.equal(s.completions.filter((c) => c.task_id === task_id).length, 1); assert.equal(Date.parse(s.completions[0].done_at), Date.parse('2026-12-01T10:00:00Z')); assert.ok(s.rev > r0);
+});
+test('deeltaken: bewaren, apart afvinken vanaf twee toestellen, wijzigen, en mee in de back-up', async () => {
+  const sub = [id(), id()], task = { ...clean(make({ name: 'Groot', kind: 'once', once_date: '2027-01-29' })), subtasks: [{ id: sub[0], name: 'Een' }, { id: sub[1], name: 'Twee' }] };
+  assert.deepEqual((await op({ type: 'create_task', task })).j, { ok: true }); const r0 = (await st()).rev, tick = (sub_id, type = 'subtick') => op({ type, task_id: task.id, due: '2000-01-01', sub_id, task_name: 'Groot', sub_name: 'x' });
+  await Promise.all([tick(sub[0]), tick(sub[1]), tick(sub[0])]); let s = await st(); assert.equal(s.subticks.length, 2); assert.ok(s.rev > r0);
+  await tick(sub[1], 'subuntick'); s = await st(); assert.deepEqual(s.subticks.map((x) => x.sub_id), [sub[0]]);
+  const mine = s.tasks.find((t) => t.id === task.id); assert.deepEqual(mine.subtasks, task.subtasks);
+  const more = [...task.subtasks, { id: id(), name: 'Drie' }]; assert.deepEqual((await op({ type: 'update_task', task_id: task.id, patch: { subtasks: more }, base: { subtasks: task.subtasks } })).j, { ok: true });
+  assert.equal((await op({ type: 'update_task', task_id: task.id, patch: { subtasks: [] }, base: { subtasks: task.subtasks } })).j.conflict, 'changed');
+  await op({ type: 'update_task', task_id: task.id, patch: { once_date: '2027-01-28' }, base: { once_date: '2027-01-29' } }); assert.equal((await st()).subticks.length, 1, 'vinkje blijft na verschuiven');
+  const b = await st(); await tick(sub[0], 'subuntick'); await op({ type: 'delete_task', task_id: task.id });
+  assert.equal((await call('/rest/v1/rpc/restore_backup', { data: b }, A)).s, 200); s = await st(); assert.deepEqual([s.subticks.length, s.tasks.find((t) => t.id === task.id).subtasks.length], [1, 3]);
+  const { subticks, ...old } = b; assert.equal((await call('/rest/v1/rpc/restore_backup', { data: { ...old, tasks: old.tasks.map(({ subtasks, ...t }) => t) } }, A)).s, 200, 'oude back-up zonder deeltaken');
+  assert.ok((await op({ type: 'create_task', task: { ...clean(make({ name: 'x', kind: 'daily', weekdays: [1] })), subtasks: { a: 1 } } })).s >= 400);
 });
 test('back-up en terugzetten geeft hetzelfde; foute back-up verandert niets', async () => {
   for (let i = 0; i < 3; i++) await op({ type: 'create_task', task: clean(make({ name: `B${i}`, kind: 'monthly', month_day: null, shift_friday: true })) });
